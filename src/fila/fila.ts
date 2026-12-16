@@ -1,4 +1,5 @@
 import Redis from 'ioredis';
+import { context, propagation } from '@opentelemetry/api';
 
 export const NOME_DA_FILA = 'pedidos';
 
@@ -6,6 +7,7 @@ export type MensagemPedido = {
   pedido_id: number;
   cliente_id: string;
   valor_total: number;
+  trace_context?: Record<string, string>;
 };
 
 const url = process.env.REDIS_URL ?? 'redis://localhost:6379';
@@ -18,7 +20,13 @@ export async function publicarPedido(
   redis: Redis,
   mensagem: MensagemPedido
 ): Promise<void> {
-  await redis.lpush(NOME_DA_FILA, JSON.stringify(mensagem));
+  const carrier: Record<string, string> = {};
+  propagation.inject(context.active(), carrier);
+
+  await redis.lpush(
+    NOME_DA_FILA,
+    JSON.stringify({ ...mensagem, trace_context: carrier })
+  );
 }
 
 export async function consumirPedido(

@@ -18,8 +18,13 @@ export function medirRequisicoes(
   const encerrarMedicao = duracaoDasRequisicoes.startTimer();
 
   resposta.on('finish', () => {
+    const caminhoDaRota =
+      typeof requisicao.route?.path === 'string'
+        ? requisicao.route.path
+        : 'sem_rota';
+
     encerrarMedicao({
-      route: requisicao.path,
+      route: caminhoDaRota,
       method: requisicao.method,
       status: String(resposta.statusCode),
     });

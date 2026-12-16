@@ -1,0 +1,17 @@
+groups:
+  - name: cobrancas
+    interval: 15s
+    rules:
+      - alert: FalhaEmCobrancas
+        expr: |
+          (
+            sum(rate(cobrancas_processadas_total{resultado="falha"}[3m]))
+          /
+            sum(rate(cobrancas_processadas_total[3m]))
+          ) > 0.01
+        for: 45s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Falhas inesperadas acima do budget do SLO"
+          description: "Mais de 1% das cobrancas terminou em falha na janela de 3 minutos."

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import type Redis from 'ioredis';
+import { SpanStatusCode, trace } from '@opentelemetry/api';
 import {
   buscarPedido,
   buscarProduto,
@@ -10,7 +11,13 @@ import {
 } from '../db/consultas';
 import { publicarPedido } from '../fila/fila';
 import { log } from '../telemetria/log';
-import { TIPO_DE_CONTEUDO, coletar } from '../telemetria/metricas';
+import {
+  TIPO_DE_CONTEUDO,
+  coletar,
+  pedidosCriados,
+} from '../telemetria/metricas';
+
+const tracer = trace.getTracer('loja-pedidos-api');
 
 export function criarRotas(redis: Redis): Router {
   const rotas = Router();
@@ -48,34 +55,53 @@ export function criarRotas(redis: Redis): Router {
   });
 
   rotas.post('/pedidos', async (requisicao, resposta) => {
-    const clienteId = requisicao.body?.cliente_id;
-    const itens: ItemNovoPedido[] = requisicao.body?.itens;
+    await tracer.startActiveSpan('pedido.criar', async (span) => {
+      let pedidoIdCriado: number | undefined;
 
-    if (typeof clienteId !== 'string' || !Array.isArray(itens) || itens.length === 0) {
-      resposta.status(400).json({ erro: 'cliente_id e itens sao obrigatorios' });
-      return;
-    }
+      try {
+        const clienteId = requisicao.body?.cliente_id;
+        const itens: ItemNovoPedido[] = requisicao.body?.itens;
 
-    const produtos = await buscarProdutosPorIds(itens.map((item) => item.produto_id));
-    const precoPorProduto = new Map(produtos.map((produto) => [produto.id, produto.preco]));
+        if (typeof clienteId !== 'string' || !Array.isArray(itens) || itens.length === 0) {
+          resposta.status(400).json({ erro: 'cliente_id e itens sao obrigatorios' });
+          return;
+        }
 
-    const faltando = itens.filter((item) => !precoPorProduto.has(item.produto_id));
-    if (faltando.length > 0) {
-      resposta.status(400).json({ erro: 'produto inexistente no pedido' });
-      return;
-    }
+        const produtos = await buscarProdutosPorIds(itens.map((item) => item.produto_id));
+        const precoPorProduto = new Map(produtos.map((produto) => [produto.id, produto.preco]));
 
-    const pedido = await criarPedido(clienteId, itens, precoPorProduto);
+        const faltando = itens.filter((item) => !precoPorProduto.has(item.produto_id));
+        if (faltando.length > 0) {
+          resposta.status(400).json({ erro: 'produto inexistente no pedido' });
+          return;
+        }
 
-    await publicarPedido(redis, {
-      pedido_id: pedido.id,
-      cliente_id: clienteId,
-      valor_total: pedido.valor_total,
+        const pedido = await criarPedido(clienteId, itens, precoPorProduto);
+        pedidoIdCriado = pedido.id;
+        span.setAttribute('pedido_id', pedido.id);
+        span.setAttribute('cliente_id', clienteId);
+        span.setAttribute('valor_total', pedido.valor_total);
+
+        await publicarPedido(redis, {
+          pedido_id: pedido.id,
+          cliente_id: clienteId,
+          valor_total: pedido.valor_total,
+        });
+
+        pedidosCriados.inc();
+        log.info('pedido ' + pedido.id + ' criado para ' + clienteId, pedido.id);
+
+        resposta.status(202).json({ pedido_id: pedido.id, status: 'pendente' });
+      } catch (erro) {
+        const excecao = erro instanceof Error ? erro : new Error(String(erro));
+        span.recordException(excecao);
+        span.setStatus({ code: SpanStatusCode.ERROR, message: excecao.message });
+        log.error('erro ao criar pedido: ' + excecao.message, pedidoIdCriado);
+        throw excecao;
+      } finally {
+        span.end();
+      }
     });
-
-    log.info('pedido ' + pedido.id + ' criado para ' + clienteId);
-
-    resposta.status(202).json({ pedido_id: pedido.id, status: 'pendente' });
   });
 
   rotas.get('/pedidos/:id', async (requisicao, resposta) => {

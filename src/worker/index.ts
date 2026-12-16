@@ -1,13 +1,26 @@
 import http from 'node:http';
+import {
+  ROOT_CONTEXT,
+  SpanStatusCode,
+  context,
+  defaultTextMapGetter,
+  propagation,
+  trace,
+} from '@opentelemetry/api';
 import { atualizarStatusPedido } from '../db/consultas';
 import { esperarBanco, fecharPool } from '../db/pool';
 import { migrar } from '../db/migracao';
 import { consumirPedido, criarConexaoRedis } from '../fila/fila';
 import { log } from '../telemetria/log';
-import { TIPO_DE_CONTEUDO, coletar } from '../telemetria/metricas';
+import {
+  TIPO_DE_CONTEUDO,
+  coletar,
+  pedidosConfirmados,
+} from '../telemetria/metricas';
 import { decidirStatusDoPedido } from './conciliacao';
 
 const porta = Number(process.env.WORKER_PORT ?? process.env.PORT ?? 8081);
+const tracer = trace.getTracer('loja-pedidos-worker');
 
 let rodando = true;
 
@@ -40,13 +53,49 @@ async function processarMensagem(mensagem: Record<string, unknown>): Promise<voi
   const pedidoId = Number(mensagem.pedido_id);
   const clienteId = String(mensagem.cliente_id);
   const valorTotal = Number(mensagem.valor_total);
+  const traceContext =
+    mensagem.trace_context && typeof mensagem.trace_context === 'object'
+      ? (mensagem.trace_context as Record<string, string>)
+      : {};
+  const contextoExtraido = propagation.extract(
+    ROOT_CONTEXT,
+    traceContext,
+    defaultTextMapGetter
+  );
 
-  log.info('mensagem do pedido ' + pedidoId + ' recebida da fila');
+  await context.with(contextoExtraido, () =>
+    tracer.startActiveSpan('pedido.processar', async (span) => {
+      try {
+        span.setAttribute('pedido_id', pedidoId);
+        span.setAttribute('cliente_id', clienteId);
+        span.setAttribute('valor_total', valorTotal);
 
-  const status = await decidirStatusDoPedido(clienteId, valorTotal);
-  await atualizarStatusPedido(pedidoId, status);
+        log.info('mensagem do pedido ' + pedidoId + ' recebida da fila', pedidoId);
 
-  log.info('pedido ' + pedidoId + ' ficou ' + status);
+        const status = await decidirStatusDoPedido(
+          clienteId,
+          valorTotal,
+          pedidoId
+        );
+        await atualizarStatusPedido(pedidoId, status);
+
+        span.setAttribute('pedido_status', status);
+        if (status === 'confirmado') {
+          pedidosConfirmados.inc();
+        }
+
+        log.info('pedido ' + pedidoId + ' ficou ' + status, pedidoId);
+      } catch (erro) {
+        const excecao = erro instanceof Error ? erro : new Error(String(erro));
+        span.recordException(excecao);
+        span.setStatus({ code: SpanStatusCode.ERROR, message: excecao.message });
+        log.error('erro ao processar pedido: ' + excecao.message, pedidoId);
+        throw excecao;
+      } finally {
+        span.end();
+      }
+    })
+  );
 }
 
 async function iniciar(): Promise<void> {
